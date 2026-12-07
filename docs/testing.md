@@ -1,5 +1,9 @@
 # Testing and development evidence
 
+## Development validation
+
+The safety review changes are described in [the review and physical test plan](rf-safety-review.md). Historical results below predate this branch and do not validate it. No new physical test, flashing or flight was performed.
+
 ## Observed or reported results
 
 - Photographs show a built airframe, electronics integration and a digital scale displaying 87 g with the battery on the scale. No final takeoff weight or exact physical dimensions are claimed. The CAD design dimensions are recorded separately in [Mechanical design](mechanical_design.md).
@@ -13,7 +17,7 @@
 
 ## IMU identification context
 
-A separate avionics experiment with a similar sensor returned ID `0x70` (MPU6500). It is not proof of the installed drone chip identity. No independent IMU test sketch or experimental sensor results from that other project are included here.
+The project owner specifies the installed IMU as MPU6500 (`WHO_AM_I=0x70`). Development firmware checks this identity and locks motor outputs on mismatch. This review did not independently read the physical sensor; confirm its ID, wiring and axes on the actual prototype.
 
 ## Next verification steps
 
