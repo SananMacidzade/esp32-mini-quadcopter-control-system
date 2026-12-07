@@ -6,7 +6,7 @@ An experimental brushed-motor mini quadcopter with a custom ESP32-S3 flight cont
 
 ## Project Status
 
-**Built prototype — bench testing and control development.** Radio communication, throttle response and telemetry were reported working. Stable hover and reliable roll, pitch and yaw control have not been demonstrated. This repository documents the drone itself; the custom handheld transmitter is a companion project, not part of this firmware package.
+**Built prototype — bench testing and control development.** The communication problem was resolved after improvements to the RF power supply; communication is operational. Throttle response and telemetry were reported working. Stable hover and reliable roll, pitch and yaw control have not been demonstrated. This repository documents the drone itself; the [Arduino Nano Custom Radio Controller](https://github.com/SananMacidzade/arduino-nano-custom-radio-controller) is a companion project, not part of this firmware package.
 
 ## Project Objective
 
@@ -20,7 +20,7 @@ flowchart LR
     RF -->|ACK telemetry| TX
     RF -->|SPI| MCU[ESP32-S3 SuperMini]
     MCU -->|Status and telemetry| RF
-    IMU[MPU-family IMU] -->|I2C| MCU
+    IMU[MPU6500 IMU] -->|I2C| MCU
     BAT[1S LiPo battery] --> ADC[Voltage divider]
     ADC -->|ADC| MCU
     MCU -->|Four PWM channels| DRV[AO3400 motor drivers]
@@ -44,7 +44,7 @@ The controller receives commands and validates packets. It reads the IMU, estima
 | Mass check | 87 g displayed in photographed configuration with battery on scale |
 | Receiver | nRF24L01, SPI, 250 kbps, address `DRN01` |
 | Receiver power | Dedicated HT7333 3.3 V regulator (reported) |
-| IMU | MPU-family sensor, I2C address `0x68`; installed chip ID not confirmed |
+| IMU | MPU6500, WHO_AM_I: `0x70`, I2C address `0x68` |
 | V5 IMU ranges | ±4 g accelerometer, ±500 °/s gyroscope |
 | Motor PWM | 20 kHz, 10-bit, software maximum 900/1023 |
 | Telemetry | Attitude, battery estimate, status flags, IMU and packet counters |
@@ -105,7 +105,7 @@ PID controllers calculate corrections from attitude setpoints. A four-motor mixe
 
 | Challenge | Action and outcome |
 |---|---|
-| Unstable RF communication | Added a separate HT7333 radio supply and decoupling; ACK success reportedly reached at least 96%. |
+| Unstable RF communication | Resolved the communication problem by improving the RF power supply with a separate HT7333 regulator and decoupling; ACK success reportedly reached at least 96%. |
 | Firmware compilation | Worked through conflicting declarations in earlier versions and reorganized IMU, motor and radio code. |
 | Low motor idle response | Adjusted startup and idle PWM; equal motor response is not yet confirmed. |
 | Battery reading error | Compared firmware reading with a multimeter; V5.1 tried a new calibration factor, but final accuracy is unverified. |
