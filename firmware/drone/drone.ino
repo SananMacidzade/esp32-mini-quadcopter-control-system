@@ -19,6 +19,7 @@
 #include <SPI.h>
 #include <Wire.h>
 #include <RF24.h>
+#include "receiver_safety.h"
 
 // ===================== PIN MAPPING =====================
 #define PIN_M1       4
@@ -41,6 +42,13 @@
 // ===================== RADIO =====================
 RF24 radio(PIN_NRF_CE, PIN_NRF_CSN);
 const byte NRF_ADDR[6] = "DRN01";
+// Update the companion controller branch at the same time. No legacy fallback.
+constexpr uint8_t RF_CHANNEL = 76;  // 2400 + 76 = 2476 MHz
+constexpr uint32_t RF_TIMEOUT_MS = 500;
+ReceiverSafety receiverSafety;
+bool radioReady = false;
+bool motorsReady = false;
+bool rfTimeoutLatched = false;
 
 struct __attribute__((packed)) TxPacket {
   int16_t  throttle;   // -500..+500
@@ -52,7 +60,7 @@ struct __attribute__((packed)) TxPacket {
   uint8_t  checksum;
 };
 
-// 16 byte telemetry
+// 17 byte telemetry
 struct __attribute__((packed)) TelemetryPacket {
   uint8_t  magic;        // 0xA5
   uint8_t  version;      // 5
@@ -67,6 +75,8 @@ struct __attribute__((packed)) TelemetryPacket {
   uint8_t  checksum;
 };
 
+static_assert(sizeof(TxPacket) == 12, "Control protocol size changed");
+static_assert(sizeof(TelemetryPacket) == 17, "Telemetry protocol size changed");
 TxPacket rx;
 TelemetryPacket tel;
 
@@ -97,25 +107,27 @@ const int PWM_MAX      = 900;
 
 const int THROTTLE_CENTER = 0;
 const int PID_ACTIVE_THROTTLE = 80;
-const int USB_TEST_PWM_MAX = 90;
 
 // ===================== BATTERY =====================
-const float USB_DETECT_VOLTAGE = 0.30f;
-const float BAT_WARN_VOLTAGE   = 3.55f;
-const float BAT_CRIT_VOLTAGE   = 3.30f;
-
-float ADC_CAL = 1.00f;
+const float BAT_WARN_VOLTAGE = 3.55f;
+const float BAT_CRIT_VOLTAGE = 3.30f;
+// Historical divider values, not newly measured calibration. Verify physically.
+constexpr float BAT_DIVIDER_RATIO = 2.0f;  // (Rtop + Rbottom) / Rbottom
+constexpr float BAT_ADC_GAIN = 1.0f;
+constexpr float BAT_ADC_OFFSET_V = 0.0f;   // Battery-side offset
 float batteryVoltage = 0.0f;
+float batteryInstantVoltage = 0.0f;
 float batteryEma = 0.0f;
-bool usbTestMode = false;
+bool batteryValid = false;
 bool batteryWarn = false;
-bool batteryCrit = false;
+bool batteryCrit = true;  // No valid reading at boot means outputs stay off.
 
 // ===================== IMU =====================
 const uint8_t MPU_ADDR = 0x68;
 const uint32_t IMU_I2C_CLOCK = 400000;
 
 bool imuOk = false;
+bool imuFresh = false;
 uint32_t imuErr = 0;
 uint32_t lastImuErrSeen = 0;
 
@@ -151,6 +163,7 @@ bool pidActiveNow = false;
 #define ERR_LOW_BAT   3
 #define ERR_CRIT_BAT  4
 #define ERR_MPU_FAIL  5
+#define ERR_MOTOR_FAIL 6
 
 // ===================== BUZZER =====================
 #define BEEP_NONE      0
@@ -187,19 +200,19 @@ float readBatteryVoltage();
 void updateBattery();
 
 void setupRadio();
-bool receivePacket();
+bool receivePacket(bool sensorsSafe);
 
 void updateTelemetry(uint8_t currentErr, bool armed, bool rfFailsafe);
 void queueTelemetryAck();
 
-void mpuWrite(uint8_t reg, uint8_t val);
+bool mpuWrite(uint8_t reg, uint8_t val);
 bool mpuRead(uint8_t reg, uint8_t count, uint8_t *dest);
 bool setupMPU();
 bool readMPUFast();
-void calibrateGyro();
+bool calibrateGyro();
 bool updateAngles(float dt);
 
-float updateDronePID(DronePID &p, float sp, float val, float dt);
+float updateDronePID(DronePID &p, float sp, float val, float dt, bool wrapYaw);
 void resetPID();
 
 void printDebug(int throttlePwm, bool armed, bool pidActive, uint8_t err);
@@ -351,10 +364,12 @@ void setupMotors() {
   pinMode(PIN_M3, OUTPUT); digitalWrite(PIN_M3, LOW); delay(10);
   pinMode(PIN_M4, OUTPUT); digitalWrite(PIN_M4, LOW); delay(10);
 
-  ledcAttach(PIN_M1, PWM_FREQ, PWM_BITS); delay(10);
-  ledcAttach(PIN_M2, PWM_FREQ, PWM_BITS); delay(10);
-  ledcAttach(PIN_M3, PWM_FREQ, PWM_BITS); delay(10);
-  ledcAttach(PIN_M4, PWM_FREQ, PWM_BITS); delay(10);
+  bool attached = ledcAttach(PIN_M1, PWM_FREQ, PWM_BITS); delay(10);
+  attached = ledcAttach(PIN_M2, PWM_FREQ, PWM_BITS) && attached; delay(10);
+  attached = ledcAttach(PIN_M3, PWM_FREQ, PWM_BITS) && attached; delay(10);
+  attached = ledcAttach(PIN_M4, PWM_FREQ, PWM_BITS) && attached; delay(10);
+  motorsReady = attached;
+  if (!motorsReady) Serial.println("Motor PWM setup failed - motors locked");
 
   motorsOff();
 }
@@ -367,6 +382,7 @@ void motorsOff() {
 }
 
 void motorsWriteRaw(int m1, int m2, int m3, int m4) {
+  if (!motorsReady) { motorsOff(); return; }
   ledcWrite(PIN_M1, m1);
   ledcWrite(PIN_M2, m2);
   ledcWrite(PIN_M3, m3);
@@ -374,7 +390,7 @@ void motorsWriteRaw(int m1, int m2, int m3, int m4) {
 }
 
 void mixAndWriteMotors(float rollOut, float pitchOut, float yawOut, int throttlePwm, bool pidActive) {
-  int maxAllowed = usbTestMode ? USB_TEST_PWM_MAX : PWM_MAX;
+  int maxAllowed = PWM_MAX;
   throttlePwm = clampInt(throttlePwm, 0, maxAllowed);
 
   int m1, m2, m3, m4;
@@ -416,36 +432,28 @@ void mixAndWriteMotors(float rollOut, float pitchOut, float yawOut, int throttle
 
 // ===================== BATTERY =====================
 float readBatteryVoltage() {
-  uint32_t sum = 0;
+  uint32_t sumMv = 0;
   const int N = 16;
-
-  for (int i = 0; i < N; i++) {
-    sum += analogRead(PIN_BAT_ADC);
-    delayMicroseconds(120);
-  }
-
-  float raw = sum / (float)N;
-  float vAdc = (raw / 4095.0f) * 3.3f;
-  float vBat = vAdc * 2.0f * ADC_CAL;
-
-  if (batteryEma <= 0.01f) batteryEma = vBat;
-  else batteryEma = batteryEma * 0.95f + vBat * 0.05f;
-
+  for (int i = 0; i < N; i++) sumMv += analogReadMilliVolts(PIN_BAT_ADC);
+  const float pinV = sumMv / (1000.0f * N);
+  batteryInstantVoltage = pinV * BAT_DIVIDER_RATIO * BAT_ADC_GAIN + BAT_ADC_OFFSET_V;
+  // Reject disconnected/shorted or over-range sensing. A floating input still
+  // requires a physical disconnect test; software cannot prove wiring integrity.
+  batteryValid = isfinite(batteryInstantVoltage) && pinV > 0.05f && pinV < 3.0f
+                 && batteryInstantVoltage > 0.0f && batteryInstantVoltage <= 4.5f;
+  if (!batteryValid) return 0.0f;
+  if (batteryEma <= 0.01f) batteryEma = batteryInstantVoltage;
+  else batteryEma = batteryEma * 0.95f + batteryInstantVoltage * 0.05f;
   return batteryEma;
 }
 
 void updateBattery() {
   batteryVoltage = readBatteryVoltage();
-  usbTestMode = (batteryVoltage < USB_DETECT_VOLTAGE);
-
-  if (usbTestMode) {
-    batteryWarn = false;
-    batteryCrit = false;
-    return;
-  }
-
-  batteryCrit = (batteryVoltage < BAT_CRIT_VOLTAGE);
-  batteryWarn = (!batteryCrit && batteryVoltage < BAT_WARN_VOLTAGE);
+  // Missing ADC wiring must never select a permissive USB mode. Use the raw
+  // average for the cutoff as well as the EMA, so filtering cannot delay it.
+  batteryCrit = !batteryValid || batteryInstantVoltage < BAT_CRIT_VOLTAGE
+                || batteryVoltage < BAT_CRIT_VOLTAGE;
+  batteryWarn = !batteryCrit && batteryVoltage < BAT_WARN_VOLTAGE;
 }
 
 // ===================== RADIO + TELEMETRY =====================
@@ -457,7 +465,7 @@ void setupRadio() {
     return;
   }
 
-  radio.setChannel(108);
+  radio.setChannel(RF_CHANNEL);
   radio.setDataRate(RF24_250KBPS);
   radio.setPALevel(RF24_PA_MAX);
   radio.setAutoAck(true);
@@ -467,6 +475,7 @@ void setupRadio() {
 
   radio.openReadingPipe(1, NRF_ADDR);
   radio.startListening();
+  radioReady = true;
 
   updateTelemetry(ERR_OK, false, false);
   queueTelemetryAck();
@@ -474,14 +483,27 @@ void setupRadio() {
   Serial.println("NRF24 RX + ACK telemetry OK");
 }
 
-bool receivePacket() {
+bool receivePacket(bool sensorsSafe) {
   bool got = false;
-
+  if (!radioReady) return false;
   while (radio.available()) {
+    if (radio.getDynamicPayloadSize() != sizeof(TxPacket)) {
+      radio.flush_rx();
+      rfBadCount++;
+      break;
+    }
     TxPacket temp;
     radio.read(&temp, sizeof(temp));
 
-    if (calcTxChecksum(temp) == temp.checksum) {
+    if (calcTxChecksum(temp) == temp.checksum && (temp.flags & ~0x1f) == 0
+        && temp.throttle >= -500 && temp.throttle <= 500
+        && temp.roll >= -500 && temp.roll <= 500
+        && temp.pitch >= -500 && temp.pitch <= 500
+        && temp.yaw >= -500 && temp.yaw <= 500) {
+      // Preserve EVERY valid transition in FIFO order. Keeping only the last
+      // packet could hide a rejected high-throttle ARM edge behind a low one.
+      if (sensorsSafe) receiverSafety.accept(flagIsSet(temp.flags, FLAG_ARMED), temp.throttle <= THROTTLE_CENTER);
+      else receiverSafety.lock();
       rx = temp;
       packetValid = true;
       lastPacketMs = millis();
@@ -501,10 +523,10 @@ void updateTelemetry(uint8_t currentErr, bool armed, bool rfFailsafe) {
   tel.statusFlags = 0;
 
   if (armed) tel.statusFlags |= (1 << 0);
-  if (usbTestMode) tel.statusFlags |= (1 << 1);
+  // Legacy USB flag bit 1 remains clear: no ADC-based motor-permission bypass.
   if (batteryWarn) tel.statusFlags |= (1 << 2);
   if (batteryCrit) tel.statusFlags |= (1 << 3);
-  if (imuOk) tel.statusFlags |= (1 << 4);
+  if (imuOk && imuFresh) tel.statusFlags |= (1 << 4);
   if (rfFailsafe) tel.statusFlags |= (1 << 5);
   if (pidActiveNow) tel.statusFlags |= (1 << 6);
 
@@ -525,17 +547,17 @@ void updateTelemetry(uint8_t currentErr, bool armed, bool rfFailsafe) {
 }
 
 void queueTelemetryAck() {
-  if (radio.isChipConnected()) {
+  if (radioReady && radio.isChipConnected()) {
     radio.writeAckPayload(1, &tel, sizeof(tel));
   }
 }
 
 // ===================== MPU / IMU =====================
-void mpuWrite(uint8_t reg, uint8_t val) {
+bool mpuWrite(uint8_t reg, uint8_t val) {
   Wire.beginTransmission(MPU_ADDR);
   Wire.write(reg);
   Wire.write(val);
-  Wire.endTransmission();
+  return Wire.endTransmission() == 0;
 }
 
 bool mpuRead(uint8_t reg, uint8_t count, uint8_t *dest) {
@@ -559,6 +581,7 @@ bool mpuRead(uint8_t reg, uint8_t count, uint8_t *dest) {
 bool setupMPU() {
   Wire.begin(PIN_MPU_SDA, PIN_MPU_SCL);
   Wire.setClock(IMU_I2C_CLOCK);
+  Wire.setTimeOut(10);
   delay(100);
 
   uint8_t who = 0;
@@ -570,11 +593,14 @@ bool setupMPU() {
   Serial.print("MPU WHO_AM_I: 0x");
   Serial.println(who, HEX);
 
-  mpuWrite(0x6B, 0x00);
+  if (who != 0x70) {  // Installed sensor specified as MPU6500.
+    Serial.println("Unexpected MPU identity - motors locked");
+    return false;
+  }
+  if (!mpuWrite(0x6B, 0x00)) return false;
   delay(50);
-  mpuWrite(0x1A, 0x03);
-  mpuWrite(0x1B, 0x08);
-  mpuWrite(0x1C, 0x08);
+  if (!mpuWrite(0x1A, 0x03) || !mpuWrite(0x1B, 0x08)
+      || !mpuWrite(0x1C, 0x08)) return false;
   delay(50);
 
   return true;
@@ -602,7 +628,7 @@ bool readMPUFast() {
   return true;
 }
 
-void calibrateGyro() {
+bool calibrateGyro() {
   Serial.println("Gyro calibration: drone sabit dursun...");
   float sx = 0, sy = 0, sz = 0;
   int ok = 0;
@@ -631,6 +657,7 @@ void calibrateGyro() {
   Serial.print(gyroXoff, 3); Serial.print(", ");
   Serial.print(gyroYoff, 3); Serial.print(", ");
   Serial.println(gyroZoff, 3);
+  return ok == 500;  // Incomplete startup calibration cannot enable motors.
 }
 
 bool updateAngles(float dt) {
@@ -651,11 +678,12 @@ bool updateAngles(float dt) {
 }
 
 // ===================== PID =====================
-float updateDronePID(DronePID &p, float sp, float val, float dt) {
-  float err = sp - val;
+float updateDronePID(DronePID &p, float sp, float val, float dt, bool wrapYaw) {
+  float err = wrapYaw ? wrappedAngleError(sp - val) : sp - val;
   p.integral += err * dt;
   p.integral = clampFloat(p.integral, -200.0f, 200.0f);
-  float der = (err - p.lastErr) / dt;
+  float delta = wrapYaw ? wrappedAngleError(err - p.lastErr) : err - p.lastErr;
+  float der = delta / dt;
   p.lastErr = err;
   float out = p.kp * err + p.ki * p.integral + p.kd * der;
   return clampFloat(out, -p.limit, p.limit);
@@ -685,7 +713,7 @@ void printDebug(int throttlePwm, bool armed, bool pidActive, uint8_t err) {
   Serial.print(err);
   Serial.print(" Vbat=");
   Serial.print(batteryVoltage, 2);
-  Serial.print(usbTestMode ? " USB " : " BAT ");
+  Serial.print(batteryValid ? " BAT " : " ADC_INVALID ");
   Serial.print(" Ang=");
   Serial.print(rollDeg, 1); Serial.print(",");
   Serial.print(pitchDeg, 1); Serial.print(",");
@@ -708,19 +736,21 @@ void setup() {
   startBeep(BEEP_BOOT);
 
   analogReadResolution(12);
+  analogSetPinAttenuation(PIN_BAT_ADC, ADC_11db);
   pinMode(PIN_BAT_ADC, INPUT);
 
   setupMotors();
 
   imuOk = setupMPU();
   if (imuOk) {
-    calibrateGyro();
-    Serial.println("IMU OK");
+    imuOk = calibrateGyro();
+    Serial.println(imuOk ? "IMU OK" : "Gyro calibration failed - motors locked");
   } else {
     Serial.println("IMU FAILED - motors locked");
     startBeep(BEEP_IMU_ERR);
   }
 
+  updateBattery();
   setupRadio();
 
   lastPacketMs = millis();
@@ -739,10 +769,17 @@ void loop() {
   static uint32_t lastAckUpdateMs = 0;
 
   updateBuzzer();
-  receivePacket();
-
   uint32_t nowMs = millis();
-
+  // Latch timeout BEFORE reading queued packets: a new ARM cannot hide a gap.
+  if (!packetValid || nowMs - lastPacketMs > RF_TIMEOUT_MS) {
+    receiverSafety.lock();
+    wasArmed = false;
+    motorsOff();
+    resetPID();
+    pidActiveNow = false;
+    if (!rfTimeoutLatched && radioReady) radio.flush_rx();
+    rfTimeoutLatched = true;
+  }
   if (nowMs - lastBatteryMs >= 100) {
     lastBatteryMs = nowMs;
     updateBattery();
@@ -753,8 +790,10 @@ void loop() {
   lastLoopUs = nowUs;
   dt = clampFloat(dt, 0.001f, 0.02f);
 
+  imuFresh = false;
   if (imuOk) {
-    if (!updateAngles(dt)) {
+    imuFresh = updateAngles(dt);
+    if (!imuFresh) {
       if (nowMs - lastImuAlarmMs > 3000) {
         lastImuAlarmMs = nowMs;
         startBeep(BEEP_IMU_ERR);
@@ -762,13 +801,40 @@ void loop() {
     }
   }
 
-  bool rfFailsafe = (nowMs - lastPacketMs > 500);
+  nowMs = millis();
+  // Sensor work may itself cross the timeout boundary. Check again before
+  // any FIFO packet can refresh the timestamp or affect arming.
+  if (!packetValid || nowMs - lastPacketMs > RF_TIMEOUT_MS) {
+    receiverSafety.lock();
+    wasArmed = false;
+    motorsOff();
+    resetPID();
+    pidActiveNow = false;
+    if (!rfTimeoutLatched && radioReady) radio.flush_rx();
+    rfTimeoutLatched = true;
+  }
+  const bool sensorsSafe = imuOk && imuFresh && !batteryCrit && motorsReady;
+  if (!sensorsSafe) {
+    receiverSafety.lock();
+    wasArmed = false;
+    motorsOff();
+    resetPID();
+    pidActiveNow = false;
+  }
+  const bool freshPacket = receivePacket(sensorsSafe);
+  if (freshPacket) rfTimeoutLatched = false;
+  nowMs = millis();
+  bool rfFailsafe = !packetValid || nowMs - lastPacketMs > RF_TIMEOUT_MS;
   bool rfBuzzerAlarm = (nowMs - lastPacketMs > 1500);
-  bool armed = packetValid && flagIsSet(rx.flags, FLAG_ARMED);
+  if (rfFailsafe || !sensorsSafe) { receiverSafety.lock(); wasArmed = false; }
+  bool armed = receiverSafety.armed;
+  if (!armed) pidActiveNow = false;
 
   uint8_t currentErr = ERR_OK;
   if (rfFailsafe) currentErr = ERR_RF_LOST;
+  else if (!motorsReady) currentErr = ERR_MOTOR_FAIL;
   else if (!imuOk) currentErr = ERR_MPU_FAIL;
+  else if (!imuFresh) currentErr = ERR_IMU_ERR;
   else if (batteryCrit) currentErr = ERR_CRIT_BAT;
   else if (batteryWarn) currentErr = ERR_LOW_BAT;
   else if (imuErr != lastImuErrSeen) currentErr = ERR_IMU_ERR;
@@ -801,7 +867,7 @@ void loop() {
 
   if (batteryWarn && beepMode == BEEP_NONE) startBeep(BEEP_BAT_WARN);
 
-  if (!imuOk) {
+  if (!motorsReady || !imuOk || !imuFresh) {
     motorsOff();
     resetPID();
     pidActiveNow = false;
@@ -845,8 +911,6 @@ void loop() {
     throttlePwm = clampInt(throttlePwm, PWM_MIN_FLY, PWM_MAX);
   }
 
-  if (usbTestMode) throttlePwm = clampInt(throttlePwm, 0, USB_TEST_PWM_MAX);
-
   bool pidActive = (rx.throttle >= PID_ACTIVE_THROTTLE);
   pidActiveNow = pidActive;
 
@@ -862,9 +926,9 @@ void loop() {
     if (yawSetpoint > 180.0f) yawSetpoint -= 360.0f;
     if (yawSetpoint < -180.0f) yawSetpoint += 360.0f;
 
-    rollOut  = updateDronePID(pidRoll,  rollSp,  rollDeg,  dt);
-    pitchOut = updateDronePID(pidPitch, pitchSp, pitchDeg, dt);
-    yawOut   = updateDronePID(pidYaw,   yawSetpoint, yawDeg, dt);
+    rollOut  = updateDronePID(pidRoll,  rollSp,  rollDeg,  dt, false);
+    pitchOut = updateDronePID(pidPitch, pitchSp, pitchDeg, dt, false);
+    yawOut   = updateDronePID(pidYaw,   yawSetpoint, yawDeg, dt, true);
   } else {
     resetPID();
     yawSetpoint = yawDeg;
