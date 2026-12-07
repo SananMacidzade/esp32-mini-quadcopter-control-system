@@ -57,3 +57,13 @@ Local Arduino CLI 1.6.0 builds were attempted with AVR core 1.8.8 and ESP32 core
 Native C++ regression execution was also attempted using Zig 0.13.0. Its Windows runtime-library/cache subprocesses failed in this execution environment (`Unexpected`), so these tests are **not recorded as passed**. The committed test sources are ready for the Linux workflow. `git diff --check` passed. Physical tests remain pending.
 
 Technical references: [Nordic nRF24L01+ product specification](https://devzone.nordicsemi.com/cfs-file/__key/communityserver-discussions-components-files/4/nRF24L01P_5F00_PS_5F00_v1.0.pdf) (channel center formula), [Espressif Arduino ADC API](https://docs.espressif.com/projects/arduino-esp32/en/latest/api/adc.html) (calibrated millivolt API), and [Arduino CLI action](https://github.com/arduino/setup-arduino-cli).
+
+## Confirmed Linux software validation
+
+The [GitHub Actions run](https://github.com/SananMacidzade/esp32-mini-quadcopter-control-system/actions/runs/47916621350) passed on source commit `42ec53c6959d54e58c0d0af917c186d830032e5c`:
+
+- Actual C++ receiver interlock / queued ARM-high then ARM-low / yaw-wrap regression tests passed with `g++ -std=c++11 -Wall -Wextra -Werror -pedantic`.
+- `esp32:esp32:esp32s3`, ESP32 core 3.3.12, Arduino CLI 1.6.0, RF24 1.6.2: compilation passed.
+- Flash: 362421 / 1310720 bytes. Static RAM: 24320 / 327680 bytes.
+
+This successful Linux build supersedes the failed local Windows build attempts for software verification only. It does not demonstrate RF range, calibrated ADC accuracy, correct motor/IMU orientation, reliable timing or flight. All physical checks above remain pending.
