@@ -4,6 +4,10 @@ An experimental brushed-motor mini quadcopter with a custom ESP32-S3 flight cont
 
 ![Assembled mini quadcopter](images/05_assembled_quadcopter.jpg)
 
+## Development safety review
+
+This `development/rf-safety-review` branch changes firmware; main and archived versions remain unchanged. It coordinates channel 76 (2476 MHz) with the companion controller, adds a receiver disarm/rearm interlock after faults, checks live IMU data, uses calibrated ADC millivolt conversion, and fixes yaw-error wrapping. No new physical tests or flight results are claimed. See [review, calibration procedure and required bench tests](docs/rf-safety-review.md).
+
 ## Project Status
 
 **Built prototype — bench testing and control development.** The communication problem was resolved after improvements to the RF power supply; communication is operational. Throttle response and telemetry were reported working. Stable hover and reliable roll, pitch and yaw control have not been demonstrated. This repository documents the drone itself; the [Arduino Nano Custom Radio Controller](https://github.com/SananMacidzade/arduino-nano-custom-radio-controller) is a companion project, not part of this firmware package.
@@ -42,7 +46,7 @@ The controller receives commands and validates packets. It reads the IMU, estima
 | Motor drivers | AO3400 N-channel MOSFETs; SS310 flyback diodes (reported) |
 | Battery | 1S Tattu 550 mAh 75C LiPo (reported) |
 | Mass check | 87 g displayed in photographed configuration with battery on scale |
-| Receiver | nRF24L01, SPI, 250 kbps, address `DRN01` |
+| Receiver | nRF24L01, SPI, channel 76 (2476 MHz), 250 kbps, address `DRN01`; update companion TX together |
 | Receiver power | Dedicated HT7333 3.3 V regulator (reported) |
 | IMU | MPU6500, WHO_AM_I: `0x70`, I2C address `0x68` |
 | V5 IMU ranges | ±4 g accelerometer, ±500 °/s gyroscope |
@@ -79,7 +83,7 @@ The drawing is a partial reconstruction, not an inspected as-built schematic. Un
 
 The main sketch is [drone.ino (V5)](firmware/drone/drone.ino). It includes direct IMU register access, startup gyro calibration, attitude estimation, radio packet validation, ACK telemetry, battery monitoring, motor mixing and PWM outputs.
 
-V5 is the preferred development baseline, not a verified flight release. The original source is preserved without functional changes. Earlier versions and later experiments are stored in the [firmware archive](archive/README.md). The matching external transmitter is needed to exchange the V5 packet format; see [software and protocol notes](docs/software.md).
+V5 is the preferred development baseline, not a verified flight release. Main and archived source remain preserved; this branch contains the safety changes documented in [the development review](docs/rf-safety-review.md). Earlier versions and later experiments are stored in the [firmware archive](archive/README.md). The matching external transmitter is needed to exchange the V5 packet format; see [software and protocol notes](docs/software.md).
 
 ## Control Algorithms
 
@@ -93,10 +97,10 @@ PID controllers calculate corrections from attitude setpoints. A four-motor mixe
 |---|---|
 | Throttle control | Motor response reported |
 | Normal / Sport | ±25° / ±45° angle limits implemented, flight response not validated |
-| Arming | Receiver uses incoming arm flag; recovery interlock needs improvement |
+| Arming | Receiver permission requires healthy sensors and low-throttle disarm then a new low-throttle ARM edge after boot/fault |
 | Attitude control | PID implemented; directional response remains unresolved |
-| RF failsafe | Motor stop after 500 ms without a valid packet implemented; recovery needs testing |
-| Battery monitoring | Warning at 3.55 V and critical stop at 3.30 V outside USB-test mode; ADC accuracy unverified |
+| RF failsafe | Motor stop after 500 ms without a valid packet; latched disarm/rearm recovery implemented, physical timing unverified |
+| Battery monitoring | Warning at 3.55 V and critical stop at 3.30 V; millivolt ADC conversion and invalid-sensor lockout; physical calibration pending |
 | ACK telemetry | Reported working with matching V5 transmitter |
 | AutoLand | Experimental throttle reduction only; no verified landing function |
 | Autopilot / Stabilize flags | Present in packet format, not separate receiver modes in V5 |
@@ -146,15 +150,15 @@ All five prototype photographs and three CAD screenshots were supplied by the pr
 
 - Reliable attitude control and stable hover are not verified.
 - Motor positions, rotation directions and correction signs need physical confirmation.
-- RF recovery and runtime IMU error handling need safer interlocks.
+- New RF/IMU/battery interlocks require propeller-free fault-injection and timing tests before use.
 - Yaw is gyro-only and drifts; battery ADC calibration is incomplete.
-- The legacy RF channel setting is outside the usual 2.4 GHz ISM band. Review both ends of the radio link before use.
+- Channel 76 must be flashed on both intended endpoints. Verify local RF rules, interference and transmitter power; do not mix aircraft and quadcopter protocols.
 
 See [known issues](docs/known_issues.md) for the detailed static review.
 
 ## Future Improvements
 
-Confirm the actual wiring and IMU axes, verify channel and mixer behavior in safe bench tests, improve failsafe handling, calibrate battery sensing, and evaluate motor consistency and center of gravity. A FlySky i-BUS receiver is a possible future alternative, not an implemented feature. No autonomous navigation or controlled flight performance is claimed.
+Confirm the actual wiring and IMU axes, verify channel and mixer behavior in safe bench tests, validate the new failsafe interlock, calibrate battery sensing, and evaluate motor consistency and center of gravity. A FlySky i-BUS receiver is a possible future alternative, not an implemented feature. No autonomous navigation or controlled flight performance is claimed.
 
 ## Repository Structure
 
@@ -186,7 +190,7 @@ archive/
 
 ## Setup and Usage
 
-Use Arduino IDE with ESP32 Arduino Core 3.x and the RF24 library (TMRh20). SPI and Wire are built in. Open `firmware/drone/drone.ino` and select the board settings appropriate for the ESP32-S3 SuperMini. Exact library versions were not recorded. The separate handheld controller must use a compatible V5 protocol; its firmware is outside this repository. The source was not newly compiled or flashed during portfolio preparation.
+Use Arduino IDE with ESP32 Arduino Core 3.x and the RF24 library (TMRh20). SPI and Wire are built in. Open `firmware/drone/drone.ino` and select the board settings appropriate for the ESP32-S3 SuperMini. Exact library versions were not recorded. The separate handheld controller must use the coordinated development channel 76 and compatible V5 protocol; its firmware is outside this repository. The source was not newly compiled or flashed during portfolio preparation.
 
 **Bench testing only:** Remove propellers and disconnect motor power during wiring checks. Verify power connections and radio settings before use. Keep the IMU still during startup calibration. Use Serial Monitor at 115200 baud for diagnosis. Do not attempt flight until control direction, failsafe and sensor fault behavior are verified.
 
